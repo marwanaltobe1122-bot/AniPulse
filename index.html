@@ -11,6 +11,13 @@
 <div class="name legend"></div><div class="plot"><canvas tabindex="0" aria-label="تحرك بين الأيام بمفاتيح الاتجاه"></canvas><div class="tip" hidden></div><div class="empty" hidden></div></div><div class="extra"></div></section>
 <section class="box chart" id="episodes">
 <div class="row"><div class="group"><b class="imdb">IMDb</b><h2>تقييم الحلقات</h2></div><div class="group" id="filters"><select aria-label="الموسم" id="season"></select><select aria-label="الفرز" id="order"><option value="number">رقم الحلقة</option><option value="top">الأعلى تقييمًا</option><option value="low">الأقل تقييمًا</option></select></div></div>
+<details id="autoSettings"><summary style="color:var(--mint)">تفعيل التحديث التلقائي لتقييمات IMDb</summary>
+<p>اطلب <a target="_blank" rel="noopener noreferrer" href="https://www.omdbapi.com/apikey.aspx">مفتاح OMDb المجاني</a> واختر FREE، ثم فعّله من الإيميل. يُحفظ المفتاح في هذا المتصفح ويُرسل إلى OMDb فقط. استخدم جهازك الشخصي.</p>
+<label for="omkey">مفتاح OMDb</label><input type="password" dir="ltr" autocomplete="off" id="omkey" placeholder="API key" style="font-size:16px">
+<div class="group" style="margin-top:10px"><button class="action" id="activate">حفظ وتفعيل</button><button id="forget" hidden>حذف المفتاح</button></div>
+<p id="keyMsg" role="status"></p>
+<p>يفحص الموقع الموسم عند فتحه وكل 15 دقيقة أثناء المشاهدة. قد تتأخر درجات IMDb في الوصول إلى OMDb.</p></details>
+<div class="row"><small role="status" id="autoState"></small><button id="poll" hidden>تحديث الآن</button></div>
 <div id="match" aria-live="polite"></div><div id="grid"></div>
 <details id="settings"><summary>مصدر التقييمات وإعدادات المطابقة</summary>
 <p>التقييمات في الملف الشخصي من بيانات IMDb بتاريخ 27 ديسمبر 2026. قد يختلف ترتيب المواسم عن MyAnimeList. اختر الموسم يدويًا عند الحاجة. اضغط على أي حلقة لفتح صفحتها.</p>
@@ -172,31 +179,110 @@ $('#import').onchange=async e=>{
  try{await personalStore(s);$('#notice').textContent='تم حفظ التقييمات في هذا المتصفح.'}catch{$('#notice').textContent='تم الاستيراد لهذه الجلسة فقط.'}
  }catch{$('#notice').textContent='اختر ملف AniPulse.html الشخصي الذي يحتوي على التقييمات.'}
 }
+const pref='anipulse.omdb.v1'
+let apiKey='',rev=0,stamp=0,liveRow=null,preferred='1',loadingLive=false
+try{apiKey=localStorage.getItem(pref)||''}catch{}
+function showKey(){
+ $('#autoSettings summary').textContent=apiKey?'إعدادات التحديث التلقائي · OMDb':'تفعيل التحديث التلقائي لتقييمات IMDb'
+ $('#forget').hidden=!apiKey
+ $('#poll').hidden=!apiKey
+}
+function parseSeason(d,num){
+ if(!Array.isArray(d.Episodes)||!d.Episodes.length||Number(d.Season)!==Number(num))throw Error('empty')
+ const rows=[]
+ for(const e of d.Episodes){
+  if(!/^tt\d+$/.test(e.imdbID)||!/^\d+$/.test(e.Episode))continue
+  const v=Number(e.imdbRating),n=Number(String(e.imdbVotes||'').replaceAll(',',''))
+  rows.push([Number(e.Episode),e.imdbID,v>0&&v<=10?v:null,n>0?n:null])
+ }
+ if(!rows.length)throw Error('empty')
+ return {rows:rows.sort((a,b)=>a[0]-b[0]),count:Math.min(500,Math.max(Number(num),Number(d.totalSeasons)||1)),title:d.Title||''}
+}
+async function requestSeason(key,id,num){
+ const query=new URLSearchParams({apikey:key,i:id,Season:String(num)})
+ const r=await fetch('https://www.omdbapi.com/?'+query,{cache:'no-store',referrerPolicy:'no-referrer',redirect:'error',signal:AbortSignal.timeout(15000)})
+ const d=await r.json()
+ if(/limit/i.test(d.Error))throw Error('limit')
+ if(r.status===401||/api key/i.test(d.Error))throw Error('key')
+ if(!r.ok)throw Error('network')
+ return parseSeason(d,num)
+}
+function problem(e){
+ return ({limit:'وصلت لحد طلبات OMDb اليومي.',key:'تأكد من صحة المفتاح وتفعيله من رسالة OMDb.',empty:'هذا الموسم غير متاح في OMDb حتى الآن. راجع رقم الموسم ومعرّف المسلسل.'})[e.message]||'تعذّر الاتصال بـ OMDb. سيحاول الموقع مجددًا.'
+}
+async function poll(){
+ if(!apiKey||!series||loadingLive)return
+ const token=++rev,num=preferred
+ stamp=Date.now();loadingLive=true
+ $('#autoState').textContent='جارٍ جلب تقييمات الحلقات من OMDb…'
+ try{
+ const data=await requestSeason(apiKey,series,num)
+ if(token!==rev)return
+ liveRow={...data,num,id:series}
+ const count=Math.max(data.count,...Array.from($('#season').options,o=>Number(o.value)))
+ $('#season').replaceChildren(...Array.from({length:count},(_,i)=>new Option('الموسم '+(i+1),i+1)))
+ $('#season').value=num;$('#filters').hidden=false
+ $('#autoState').textContent='آخر فحص عبر OMDb · '+new Date().toLocaleTimeString('ar-OM',{hour:'2-digit',minute:'2-digit'})+' · فحص كل 15 دقيقة'
+ displayEpisodes()
+ }catch(e){
+ if(token===rev){$('#autoState').textContent=problem(e)+(liveRow?' المعروض من آخر فحص ناجح.':library?' التقييمات المحفوظة من 27 ديسمبر 2026.':'');displayEpisodes()}
+ }finally{if(token===rev)loadingLive=false}
+}
+function maybePoll(){if(!document.hidden&&Date.now()-stamp>=900000)poll()}
+setInterval(maybePoll,30000)
+document.addEventListener('visibilitychange',maybePoll)
+$('#poll').onclick=poll
+$('#forget').onclick=()=>{
+ try{localStorage.removeItem(pref)}catch{}
+ apiKey='';$('#omkey').value='';showKey();$('#keyMsg').textContent='تم إيقاف التحديث.';matchShow(items[0])
+}
+$('#activate').onclick=async()=>{
+ const input=$('#omkey'),key=input.value.trim()
+ if(!/^[a-zA-Z0-9]{4,64}$/.test(key)){$('#keyMsg').textContent='أدخل مفتاح OMDb الذي وصلك بالإيميل.';return}
+ $('#activate').disabled=true;$('#keyMsg').textContent='جارٍ التحقق من المفتاح…'
+ try{
+ await requestSeason(key,'tt0409591','1')
+ apiKey=key;input.value='';showKey()
+ try{localStorage.setItem(pref,key);$('#keyMsg').textContent='تم التفعيل والحفظ على هذا المتصفح.'}catch{$('#keyMsg').textContent='تم التفعيل لهذه الجلسة فقط.'}
+ $('#autoSettings').open=false
+ if(series)fillSeason(series,preferred);else matchShow(items[0])
+ }catch(e){$('#keyMsg').textContent=problem(e)}finally{$('#activate').disabled=false}
+}
+showKey()
+
 function fillSeason(id,s){
+ rev++;loadingLive=false;liveRow=null;preferred=String(Number(s)>0&&Number(s)<=500?Number(s):1)
+ $('#autoState').textContent=apiKey&&!id?'حدّد المسلسل من إعدادات المطابقة إذا لم يظهر تلقائيًا.':''
+
  series=id||''
  const rec=library?.[series],seasons=rec?Object.keys(rec[3]).filter(n=>/^\d+$/.test(n)).sort((a,b)=>a-b):[]
  $('#season').replaceChildren(...seasons.map(n=>new Option('الموسم '+n,n)))
  $('#season').value=seasons.includes(String(s))?String(s):seasons[0]||''
- $('#filters').hidden=!seasons.length
- displayEpisodes()
+ if(apiKey&&series&&!seasons.includes(preferred)){$('#season').add(new Option('الموسم '+preferred,preferred));$('#season').value=preferred}
+ $('#filters').hidden=!$('#season').options.length
+ displayEpisodes();poll()
 }
 function displayEpisodes(){
  let grid=$('#grid'),info=$('#match'),a=items[0],season=$('#season').value
  grid.replaceChildren()
  const url=series?'https://www.imdb.com/title/'+series+'/episodes/'+(season?'?season='+season:''):'https://www.imdb.com/find/?q='+encodeURIComponent(a.title_english||a.title)
  const link='<a target="_blank" rel="noopener" href="'+url+'">'+(series?'فتح الحلقات على IMDb':'البحث في IMDb')+'</a>'
- if(!library){info.innerHTML='لعرض التقييمات هنا، اختر نسختك الشخصية من جهازك. <button id="loadData">استيراد التقييمات</button>'+link;$('#loadData').onclick=()=>$('#import').click();return}
- if(!season){info.innerHTML='لم تتوفر مطابقة مؤكدة. يمكنك إدخال رقم المسلسل في الإعدادات أدناه. · '+link;return}
- let [name,,,seasons]=library[series],rows=seasons[season].slice(),rated=rows.filter(r=>r[2]!=null)
+ const active=liveRow&&liveRow.id===series&&liveRow.num===preferred
+ const rec=library?.[series],saved=rec?.[3]?.[preferred]
+ if(!active&&!saved){
+ if(!apiKey&&!library){info.innerHTML='فعّل التحديث التلقائي أعلاه أو استورد ملفك الشخصي. <button id="loadData">استيراد التقييمات</button>'+link;$('#loadData').onclick=()=>$('#import').click();return}
+ info.innerHTML=(series?'':'لم تتوفر مطابقة مؤكدة. يمكنك إدخال رقم المسلسل في الإعدادات أدناه. · ')+link;return
+ }
+ const name=active?liveRow.title:rec[0],rows=(active?liveRow.rows:saved).slice(),rated=rows.filter(r=>r[2]!=null)
  const mode=$('#order').value
  if(mode!=='number')rows.sort((a,b)=>a[2]==null?1:b[2]==null?-1:(mode==='top'?-1:1)*(a[2]-b[2]))
- info.innerHTML='<bdi>'+escapeText(name)+'</bdi> · '+rated.length+' من '+rows.length+' حلقة بتقييم · '+link+(Object.keys(seasons).length>1?'<br>الترقيم حسب IMDb. اختر الموسم من القائمة.':'')
+ info.innerHTML=(active?'OMDb · ':'ملف شخصي · 27 ديسمبر 2026 · ')+'<bdi>'+escapeText(name)+'</bdi> · '+rated.length+' من '+rows.length+' حلقة بتقييم · '+link+($('#season').options.length>1?'<br>الترقيم حسب IMDb. اختر الموسم من القائمة.':'')
  for(const [ep,id,v,n] of rows){
  if(!/^tt\d+$/.test(id))continue
  const card=document.createElement('a')
  card.href='https://www.imdb.com/title/'+id+'/';card.target='_blank';card.rel='noopener'
  card.style.setProperty('--tone',v==null?'#a4b2c6':v>=8.5?'#48e3c4':v>=8?'#8abaff':v>=7?'#ffd373':'#ff9999')
- card.innerHTML='<small>الحلقة '+Number(ep)+'</small>'+(v==null?'<strong>—</strong><small>بانتظار التقييم</small>':'<strong dir="ltr">★ '+Number(v).toFixed(1)+'</strong><small>'+Number(n).toLocaleString('en-US')+' صوت</small>')
+ card.innerHTML='<small>الحلقة '+Number(ep)+'</small>'+(v==null?'<strong>—</strong><small>بانتظار التقييم</small>':'<strong dir="ltr">★ '+Number(v).toFixed(1)+'</strong><small>'+(n==null?'IMDb':Number(n).toLocaleString('en-US')+' صوت')+'</small>')
  grid.append(card)
  }
  grid.scrollTop=0
@@ -206,9 +292,9 @@ async function matchShow(a){
  $('#manual').value=''
  if(known[a.mal_id])return fillSeason(known[a.mal_id],1)
  fillSeason('')
- if(!library||a.type==='Movie')return
+ if((!library&&!apiKey)||a.type==='Movie')return
  const names=[a.title,a.title_english].map(normalize).filter(Boolean)
- let ids=Object.keys(library).filter(id=>library[id][2]==a.year&&library[id].slice(0,2).some(t=>names.includes(normalize(t))))
+ let ids=Object.keys(library||{}).filter(id=>library[id][2]==a.year&&library[id].slice(0,2).some(t=>names.includes(normalize(t))))
  if(ids.length===1)return fillSeason(ids[0],1)
  try{
  let j=await(await fetch('https://api.ani.zip/mappings?mal_id='+Number(a.mal_id),{signal:AbortSignal.timeout(9500)})).json()
@@ -217,7 +303,8 @@ async function matchShow(a){
  if(token===lookupToken&&/^tt\d+$/.test(id))fillSeason(id,j.episodes?.['1']?.seasonNumber)
  }catch{}
 }
-$('#season').onchange=$('#order').onchange=displayEpisodes
+$('#season').onchange=()=>{preferred=$('#season').value;rev++;loadingLive=false;liveRow=null;displayEpisodes();poll()}
+$('#order').onchange=displayEpisodes
 $('#apply').onclick=()=>{let id=$('#manual').value.match(/tt\d+/)?.[0];if(!id){$('#notice').textContent='أدخل رقمًا يبدأ بـ tt';return}lookupToken++;fillSeason(id,1)}
 $('#restore').onclick=()=>matchShow(items[0])
 initRatings()
